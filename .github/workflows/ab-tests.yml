@@ -1,0 +1,212 @@
+name: A/B Test Management
+
+on:
+  # Run daily to check for stale tests and generate reports
+  schedule:
+    - cron: '0 9 * * *'  # 9 AM UTC daily
+  # Manual trigger for on-demand reports
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - report
+          - check-stale
+          - stop-stale
+
+env:
+  MAX_TEST_DAYS: 30
+
+jobs:
+  # ──────────────────────────────────────────────
+  # Check for stale A/B tests (running too long)
+  # ──────────────────────────────────────────────
+  check-stale-tests:
+    name: Check Stale A/B Tests
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event.inputs.action == 'check-stale' ||
+      github.event.inputs.action == 'stop-stale'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for long-running tests
+        id: stale
+        env:
+          API_URL: ${{ vars.API_URL }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_API_TOKEN }}
+        run: |
+          if [ -z "$API_URL" ] || [ -z "$ADMIN_TOKEN" ]; then
+            echo "::warning::API_URL or ADMIN_TOKEN not configured"
+            echo "stale_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" \
+            "$API_URL/api/v1/ab-tests" 2>/dev/null || echo '{"data":[]}')
+
+          CUTOFF=$(date -u -d "-${MAX_TEST_DAYS} days" +%Y-%m-%dT%H:%M:%S 2>/dev/null || \
+                   date -u -v-${MAX_TEST_DAYS}d +%Y-%m-%dT%H:%M:%S)
+
+          STALE=$(echo "$RESPONSE" | jq --arg cutoff "$CUTOFF" \
+            '[.data[]? | select(.status == "running" and .startedAt < $cutoff)]')
+
+          COUNT=$(echo "$STALE" | jq 'length')
+          echo "stale_count=$COUNT" >> "$GITHUB_OUTPUT"
+
+          if [ "$COUNT" -gt 0 ]; then
+            echo "::warning::Found $COUNT stale A/B test(s) running > $MAX_TEST_DAYS days:"
+            echo "$STALE" | jq -r '.[] | "  - \(.name) started \(.startedAt) (event: \(.targetEvent))"'
+            echo "stale_ids=$(echo "$STALE" | jq -r '[.[].\"_id\"] | join(",")')" >> "$GITHUB_OUTPUT"
+          else
+            echo "No stale tests found."
+          fi
+
+      - name: Auto-stop stale tests
+        if: >-
+          github.event.inputs.action == 'stop-stale' &&
+          steps.stale.outputs.stale_count != '0'
+        env:
+          API_URL: ${{ vars.API_URL }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_API_TOKEN }}
+        run: |
+          IFS=',' read -ra IDS <<< "${{ steps.stale.outputs.stale_ids }}"
+          for ID in "${IDS[@]}"; do
+            echo "Stopping test $ID ..."
+            curl -sf -X PATCH \
+              -H "Authorization: Bearer $ADMIN_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d '{}' \
+              "$API_URL/api/v1/ab-tests/$ID/stop" || echo "Failed to stop $ID"
+          done
+
+  # ──────────────────────────────────────────────
+  # Generate A/B test results report
+  # ──────────────────────────────────────────────
+  report:
+    name: A/B Test Results Report
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event.inputs.action == 'report'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate report
+        id: report
+        env:
+          API_URL: ${{ vars.API_URL }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_API_TOKEN }}
+        run: |
+          if [ -z "$API_URL" ] || [ -z "$ADMIN_TOKEN" ]; then
+            echo "::warning::API_URL or ADMIN_TOKEN not configured"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" \
+            "$API_URL/api/v1/ab-tests" 2>/dev/null || echo '{"data":[]}')
+
+          TOTAL=$(echo "$RESPONSE" | jq '.data | length')
+          RUNNING=$(echo "$RESPONSE" | jq '[.data[]? | select(.status == "running")] | length')
+          COMPLETED=$(echo "$RESPONSE" | jq '[.data[]? | select(.status == "completed")] | length')
+          DRAFT=$(echo "$RESPONSE" | jq '[.data[]? | select(.status == "draft")] | length')
+
+          {
+            echo "# A/B Test Report — $(date -u +%Y-%m-%d)"
+            echo ""
+            echo "| Metric | Count |"
+            echo "|--------|-------|"
+            echo "| Total tests | $TOTAL |"
+            echo "| Running | $RUNNING |"
+            echo "| Completed | $COMPLETED |"
+            echo "| Draft | $DRAFT |"
+            echo ""
+          } > report.md
+
+          # Fetch results for running tests
+          RUNNING_IDS=$(echo "$RESPONSE" | jq -r '.data[]? | select(.status == "running") | ._id')
+          if [ -n "$RUNNING_IDS" ]; then
+            echo "## Running Tests" >> report.md
+            echo "" >> report.md
+
+            for ID in $RUNNING_IDS; do
+              RESULT=$(curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" \
+                "$API_URL/api/v1/ab-tests/$ID/results" 2>/dev/null || echo '{}')
+
+              NAME=$(echo "$RESULT" | jq -r '.data.test.name // "unknown"')
+              EVENT=$(echo "$RESULT" | jq -r '.data.test.targetEvent // "unknown"')
+              ASSIGNS=$(echo "$RESULT" | jq -r '.data.totalAssignments // 0')
+
+              echo "### $NAME" >> report.md
+              echo "- Event: \`$EVENT\`" >> report.md
+              echo "- Total assignments: $ASSIGNS" >> report.md
+              echo "" >> report.md
+              echo "| Variant | Sent | Opened | Converted | Open Rate | Conv. Rate |" >> report.md
+              echo "|---------|------|--------|-----------|-----------|------------|" >> report.md
+
+              echo "$RESULT" | jq -r '.data.results[]? | 
+                "| \(.variantId) | \(.metrics.sent) | \(.metrics.opened) | \(.metrics.converted) | \(.openRate)% | \(.conversionRate)% |"' >> report.md
+
+              echo "" >> report.md
+            done
+          fi
+
+          cat report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-test-report-${{ github.run_number }}
+          path: report.md
+          retention-days: 90
+
+  # ──────────────────────────────────────────────
+  # Validate A/B test code consistency
+  # ──────────────────────────────────────────────
+  validate-ab-code:
+    name: Validate A/B Test Code
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Verify A/B models load correctly
+        run: |
+          node -e "
+            require('./src/models/ABTest');
+            require('./src/models/ABAssignment');
+            require('./src/services/abtest.service');
+            console.log('A/B test modules validated successfully');
+          "
+
+      - name: Check event-listener A/B integration
+        run: |
+          echo "Verifying A/B test integration in event listeners..."
+          for FILE in src/events/listeners/*.listener.js; do
+            if grep -q "abTestService" "$FILE"; then
+              echo "  ✓ $FILE — A/B integration present"
+            else
+              echo "  ○ $FILE — no A/B integration (may be intentional)"
+            fi
+          done
+
+      - name: Verify A/B tracking hooks
+        run: |
+          echo "Checking tracking hooks..."
+          grep -l "trackOpen\|trackConversion" src/services/*.js | while read FILE; do
+            echo "  ✓ $FILE — has A/B tracking"
+          done

@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prosi-api
+  namespace: prosi
+  labels:
+    app: prosi-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: prosi-api
+  template:
+    metadata:
+      labels:
+        app: prosi-api
+    spec:
+      containers:
+        - name: prosi-api
+          image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/prosi-ecommerce:latest
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: prosi-config
+            - secretRef:
+                name: prosi-secrets
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "250m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health/ready
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10

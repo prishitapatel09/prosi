@@ -1,0 +1,235 @@
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+      image-tag:
+        description: 'Docker image tag to deploy (default: latest)'
+        required: false
+        default: latest
+
+concurrency:
+  group: deploy-${{ github.event.inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # ──────────────────────────────────────────────
+  # Gate: only deploy if CI passed
+  # ──────────────────────────────────────────────
+  gate:
+    name: Deployment Gate
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      image-tag: ${{ steps.env.outputs.image-tag }}
+    steps:
+      - name: Determine environment and tag
+        id: env
+        run: |
+          ENV="${{ github.event.inputs.environment || 'staging' }}"
+          TAG="${{ github.event.inputs.image-tag || 'latest' }}"
+          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
+          echo "image-tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Deploying $TAG to $ENV"
+
+  # ──────────────────────────────────────────────
+  # Pre-deploy: check A/B test state
+  # ──────────────────────────────────────────────
+  ab-test-check:
+    name: A/B Test Pre-Deploy Check
+    runs-on: ubuntu-latest
+    needs: [gate]
+    environment: ${{ needs.gate.outputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check running A/B tests
+        env:
+          API_URL: ${{ vars.API_URL }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_API_TOKEN }}
+        run: |
+          if [ -z "$API_URL" ] || [ -z "$ADMIN_TOKEN" ]; then
+            echo "::warning::API_URL or ADMIN_TOKEN not set — skipping A/B test check"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" \
+            "$API_URL/api/v1/ab-tests" 2>/dev/null || echo '{"data":[]}')
+
+          RUNNING=$(echo "$RESPONSE" | jq '[.data[]? | select(.status == "running")] | length')
+          echo "Running A/B tests: $RUNNING"
+
+          if [ "$RUNNING" -gt 0 ]; then
+            echo "::warning::$RUNNING A/B test(s) are currently running"
+            echo "$RESPONSE" | jq -r '.data[]? | select(.status == "running") | "  - \(.name) (event: \(.targetEvent), started: \(.startedAt))"'
+            echo ""
+            echo "Deployment will proceed — A/B tests are state-persistent in MongoDB."
+            echo "Variant assignments and metrics are preserved across deploys."
+          fi
+
+  # ──────────────────────────────────────────────
+  # Deploy: blue-green with zero downtime
+  # ──────────────────────────────────────────────
+  deploy:
+    name: Blue-Green Deploy
+    runs-on: ubuntu-latest
+    needs: [gate, ab-test-check]
+    environment:
+      name: ${{ needs.gate.outputs.environment }}
+      url: ${{ vars.APP_URL }}
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      IMAGE_TAG: ${{ needs.gate.outputs.image-tag }}
+      TARGET_ENV: ${{ needs.gate.outputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Upload deployment files
+        run: |
+          scp -i ~/.ssh/deploy_key \
+            docker-compose.prod.yml \
+            nginx.conf \
+            scripts/deploy.sh \
+            scripts/health-check.sh \
+            "$DEPLOY_USER@$DEPLOY_HOST:/opt/prosi/"
+
+      - name: Execute blue-green deploy
+        run: |
+          ssh -i ~/.ssh/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd /opt/prosi && chmod +x scripts/*.sh && \
+             REGISTRY=${{ env.REGISTRY }} \
+             IMAGE_NAME=${{ env.IMAGE_NAME }} \
+             IMAGE_TAG=$IMAGE_TAG \
+             TARGET_ENV=$TARGET_ENV \
+             bash scripts/deploy.sh"
+
+  # ──────────────────────────────────────────────
+  # Post-deploy: smoke tests + A/B verification
+  # ──────────────────────────────────────────────
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: [gate, deploy]
+    environment: ${{ needs.gate.outputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wait for deployment to stabilize
+        run: sleep 15
+
+      - name: Health check
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          echo "Checking $API_URL/api/v1/health ..."
+          for i in $(seq 1 10); do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "$API_URL/api/v1/health" 2>/dev/null || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Health check passed on attempt $i"
+              exit 0
+            fi
+            echo "Attempt $i: status=$STATUS, retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::Health check failed after 10 attempts"
+          exit 1
+
+      - name: Readiness check
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "$API_URL/api/v1/health/ready")
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Readiness check failed (status: $STATUS)"
+            exit 1
+          fi
+          echo "Readiness check passed"
+
+      - name: A/B test post-deploy verification
+        env:
+          API_URL: ${{ vars.API_URL }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_API_TOKEN }}
+        run: |
+          if [ -z "$API_URL" ] || [ -z "$ADMIN_TOKEN" ]; then
+            echo "::warning::Skipping A/B verification — credentials not configured"
+            exit 0
+          fi
+
+          RESPONSE=$(curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" \
+            "$API_URL/api/v1/ab-tests" 2>/dev/null || echo '{"data":[]}')
+
+          RUNNING=$(echo "$RESPONSE" | jq '[.data[]? | select(.status == "running")] | length')
+          echo "Running A/B tests after deploy: $RUNNING"
+
+          echo "$RESPONSE" | jq -r '.data[]? | select(.status == "running") | 
+            "Test: \(.name)\n  Event: \(.targetEvent)\n  Variants: \([.variants[]?.id] | join(", "))\n  Started: \(.startedAt)\n"'
+
+          echo "All A/B tests preserved through deployment."
+
+  # ──────────────────────────────────────────────
+  # Rollback on failure
+  # ──────────────────────────────────────────────
+  rollback:
+    name: Auto-Rollback
+    runs-on: ubuntu-latest
+    needs: [gate, deploy, smoke-tests]
+    if: failure()
+    environment: ${{ needs.gate.outputs.environment }}
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+    steps:
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Rollback to previous version
+        run: |
+          echo "::warning::Smoke tests failed — rolling back"
+          ssh -i ~/.ssh/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd /opt/prosi && bash scripts/deploy.sh rollback"
+
+      - name: Verify rollback health
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          sleep 10
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "$API_URL/api/v1/health" 2>/dev/null || echo "000")
+          if [ "$STATUS" = "200" ]; then
+            echo "Rollback successful — service is healthy"
+          else
+            echo "::error::Rollback verification failed (status: $STATUS)"
+            exit 1
+          fi

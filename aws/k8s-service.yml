@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: prosi-api-service
+  namespace: prosi
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+spec:
+  type: LoadBalancer
+  selector:
+    app: prosi-api
+  ports:
+    - port: 80
+      targetPort: 3000
+      protocol: TCP
